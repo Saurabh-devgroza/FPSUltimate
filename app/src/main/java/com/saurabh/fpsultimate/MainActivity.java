@@ -137,9 +137,20 @@ public class MainActivity extends Activity {
             step("Closing the game", "am force-stop " + pkg);
             step("Refresh rate", "settings put system peak_refresh_rate " + HZ[h]);
             step("Refresh rate", "settings put system min_refresh_rate " + HZ[h]);
-            step("Resolution", "device_config put game_overlay " + pkg + " mode=2"
-                    + (s > 0 ? ",downscaleFactor=" + SCALES[s] : ""));
-            step("Performance mode", "cmd game mode performance " + pkg);
+            if (Build.VERSION.SDK_INT >= 34) {
+                // Android 14+ blocks device_config for the shell, so use the game service
+                if (s > 0) {
+                    step("Resolution", "cmd game set --downscale " + SCALES[s] + " " + pkg);
+                    step("Game mode", "cmd game mode custom " + pkg);
+                } else {
+                    step("Resolution", "cmd game reset " + pkg);
+                    step("Performance mode", "cmd game mode performance " + pkg);
+                }
+            } else {
+                step("Resolution", "device_config put game_overlay " + pkg + " mode=2"
+                        + (s > 0 ? ",downscaleFactor=" + SCALES[s] : ""));
+                step("Performance mode", "cmd game mode performance " + pkg);
+            }
             if (light) {
                 backup("bmode", "settings get system screen_brightness_mode");
                 backup("bvalue", "settings get system screen_brightness");
@@ -179,8 +190,13 @@ public class MainActivity extends Activity {
             put("bmode", "settings put system screen_brightness_mode ", "settings delete system screen_brightness_mode");
             for (String pkg : PKGS) {
                 if (!prefs.contains("overlay_" + pkg)) continue;
-                put("overlay_" + pkg, "device_config put game_overlay " + pkg + " ",
-                        "device_config delete game_overlay " + pkg);
+                if (Build.VERSION.SDK_INT >= 34) {
+                    shell.run("cmd game reset " + pkg);
+                    prefs.edit().remove("overlay_" + pkg).commit();
+                } else {
+                    put("overlay_" + pkg, "device_config put game_overlay " + pkg + " ",
+                            "device_config delete game_overlay " + pkg);
+                }
                 shell.run("cmd game mode standard " + pkg);
             }
             say("Original settings restored");
