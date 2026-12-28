@@ -11,52 +11,66 @@ import android.widget.*;
 import rikka.shizuku.Shizuku;
 
 public class MainActivity extends Activity {
-    static final int PINK = Color.rgb(255, 182, 205), BLACK = Color.BLACK, PANEL = Color.rgb(28, 20, 24);
-    static final String[] NAMES = {"BGMI", "PUBG Mobile", "PUBG Mobile KR"};
+    static final int PINK = Color.rgb(255, 182, 205), BLACK = Color.BLACK,
+            PANEL = Color.rgb(34, 22, 28), SOFT = Color.rgb(205, 185, 193);
+    static final String[] NAMES = {"BGMI", "PUBG Mobile", "PUBG KR"};
     static final String[] PKGS = {"com.pubg.imobile", "com.tencent.ig", "com.pubg.krmobile"};
     static final int[] HZ = {60, 90, 120};
     static final String[] SCALES = {"1.0", "0.9", "0.8", "0.7"};
 
     private IShell shell;
     private RadioGroup game, hz, scale;
-    private CheckBox clear;
+    private CheckBox clear, bright;
+    private SeekBar level;
     private TextView status;
     private SharedPreferences prefs;
+    private volatile boolean busy;
+    private final StringBuilder problems = new StringBuilder();
 
     private final ServiceConnection conn = new ServiceConnection() {
         public void onServiceConnected(ComponentName n, IBinder b) {
             shell = IShell.Stub.asInterface(b);
-            status.setText("Shizuku connected");
+            say("Ready");
         }
-        public void onServiceDisconnected(ComponentName n) { shell = null; }
+        public void onServiceDisconnected(ComponentName n) { shell = null; say("Shizuku disconnected"); }
     };
     private final Shizuku.OnBinderReceivedListener ready = this::connect;
-    private final Shizuku.OnRequestPermissionResultListener granted = (code, result) -> connect();
+    private final Shizuku.OnRequestPermissionResultListener granted = (code, result) -> {
+        if (result == PackageManager.PERMISSION_GRANTED) connect();
+        else say("Allow FPS Ultimate inside the Shizuku app");
+    };
 
     @Override protected void onCreate(Bundle saved) {
         super.onCreate(saved);
         prefs = getSharedPreferences("s", MODE_PRIVATE);
-        LinearLayout root = new LinearLayout(this);
-        root.setOrientation(LinearLayout.VERTICAL);
-        root.setPadding(48, 48, 48, 48);
-        TextView title = text(root, "FPS Ultimate", 34);
-        title.setTextColor(PINK);
-        status = text(root, "Start Shizuku, then allow access", 14);
+        LinearLayout root = column();
+        root.setPadding(40, 56, 40, 56);
+        text(root, "FPS Ultimate", 36, PINK);
+        status = text(root, "Start Shizuku, then allow access", 14, SOFT);
 
-        game = group(root, "Game", NAMES, "game", 0);
-        hz = group(root, "Screen refresh rate", new String[]{"60 Hz", "90 Hz", "120 Hz"}, "hz", 1);
-        scale = group(root, "Render resolution (lower is cooler)",
-                new String[]{"100%", "90%", "80%", "70%"}, "scale", 2);
-        clear = new CheckBox(this);
-        clear.setText("Close background apps first");
-        clear.setTextColor(Color.WHITE);
-        clear.setChecked(prefs.getBoolean("clear", true));
-        root.addView(clear);
+        LinearLayout c = card(root, "Game");
+        game = choices(c, NAMES, "game", 0);
+        c = card(root, "Refresh rate");
+        hz = choices(c, new String[]{"60 Hz", "90 Hz", "120 Hz"}, "hz", 1);
+        c = card(root, "Resolution");
+        scale = choices(c, new String[]{"100%", "90%", "80%", "70%"}, "scale", 2);
+        text(c, "Lower runs cooler and steadier, but looks softer.", 13, SOFT);
 
-        button(root, "Apply and launch", v -> launch());
-        button(root, "Restore my original settings", v -> restore());
-        text(root, "In the game, pick Smooth graphics and the highest frame rate offered, "
-                + "and turn off shadows and anti-aliasing.", 14);
+        c = card(root, "Extras");
+        clear = check(c, "Close background apps before launch", "clear", true);
+        bright = check(c, "Set brightness", "bright", false);
+        level = new SeekBar(this);
+        level.setMax(100);
+        level.setProgress(prefs.getInt("level", 60));
+        c.addView(level);
+
+        button(root, "Apply and launch", true, v -> launch());
+        button(root, "Optimise game code (after each update)", false, v -> compile());
+        button(root, "Restore my original settings", false, v -> restore());
+
+        c = card(root, "Set these inside the game");
+        text(c, "Graphics: Smooth\nFrame rate: 90 for steadiness, 120 if offered and it holds\n"
+                + "Style: Colorful or Classic, your preference\nShadows and anti-aliasing: off", 14, Color.WHITE);
 
         ScrollView scroll = new ScrollView(this);
         scroll.setBackgroundColor(BLACK);
@@ -69,70 +83,108 @@ public class MainActivity extends Activity {
     }
 
     private void connect() {
-        if (!Shizuku.pingBinder()) return;
-        if (Shizuku.checkSelfPermission() != PackageManager.PERMISSION_GRANTED) {
-            Shizuku.requestPermission(1);
-            return;
+        try {
+            if (!Shizuku.pingBinder()) { say("Shizuku isn't running. Start it, then reopen this app."); return; }
+            if (Shizuku.checkSelfPermission() != PackageManager.PERMISSION_GRANTED) {
+                Shizuku.requestPermission(1);
+                return;
+            }
+            Shizuku.bindUserService(new Shizuku.UserServiceArgs(
+                    new ComponentName(getPackageName(), ShellService.class.getName()))
+                    .daemon(false).processNameSuffix("shell").version(2), conn);
+        } catch (Throwable e) {
+            say("Couldn't connect to Shizuku: " + e.getMessage());
         }
-        Shizuku.bindUserService(new Shizuku.UserServiceArgs(
-                new ComponentName(getPackageName(), ShellService.class.getName()))
-                .daemon(false).processNameSuffix("shell").version(1), conn);
+    }
+
+    private interface Job { void run() throws Exception; }
+
+    /** Runs shell work off the UI thread and never lets an error crash the app. */
+    private void work(String message, Job job) {
+        if (shell == null) { say("Not connected to Shizuku yet"); connect(); return; }
+        if (busy) return;
+        busy = true;
+        say(message);
+        new Thread(() -> {
+            try { job.run(); }
+            catch (Throwable e) { say("Failed: " + e.getMessage()); }
+            finally { busy = false; }
+        }).start();
+    }
+
+    private void step(String name, String cmd) throws RemoteException {
+        String out = shell.run(cmd);
+        if (out.contains("Exception") || out.startsWith("Error")) {
+            problems.append("\n").append(name).append(" was blocked by the phone");
+            if (out.contains("SecurityException")) problems.append(" (permission)");
+        }
     }
 
     private void launch() {
-        if (shell == null) { status.setText("Shizuku isn't connected. Start it and reopen the app."); connect(); return; }
-        int g = game.getCheckedRadioButtonId(), h = hz.getCheckedRadioButtonId(), s = scale.getCheckedRadioButtonId();
+        int g = game.getCheckedRadioButtonId(), h = hz.getCheckedRadioButtonId(),
+                s = scale.getCheckedRadioButtonId(), b = level.getProgress();
+        boolean kill = clear.isChecked(), light = bright.isChecked();
+        prefs.edit().putInt("game", g).putInt("hz", h).putInt("scale", s).putInt("level", b)
+                .putBoolean("clear", kill).putBoolean("bright", light).apply();
         String pkg = PKGS[g];
         Intent start = getPackageManager().getLaunchIntentForPackage(pkg);
-        if (start == null) { status.setText(NAMES[g] + " isn't installed"); return; }
-        boolean kill = clear.isChecked();
-        prefs.edit().putInt("game", g).putInt("hz", h).putInt("scale", s).putBoolean("clear", kill).apply();
-        status.setText("Applying...");
-        new Thread(() -> {
-            try {
-                backup("peak", "settings get system peak_refresh_rate");
-                backup("min", "settings get system min_refresh_rate");
-                backup("overlay_" + pkg, "device_config get game_overlay " + pkg);
-                shell.run("am force-stop " + pkg);
-                shell.run("settings put system peak_refresh_rate " + HZ[h]);
-                shell.run("settings put system min_refresh_rate " + HZ[h]);
-                String cfg = "mode=2" + (s > 0 ? ",downscaleFactor=" + SCALES[s] : "");
-                String out = shell.run("device_config put game_overlay " + pkg + " " + cfg);
-                out += shell.run("cmd game mode performance " + pkg);
-                if (kill) shell.run("am kill-all");
-                String reply = out;
-                runOnUiThread(() -> {
-                    status.setText(reply.isEmpty() ? "Applied" : reply);
-                    startActivity(start);
-                });
-            } catch (RemoteException e) {
-                runOnUiThread(() -> status.setText("Lost Shizuku: " + e.getMessage()));
+        if (start == null) { say(NAMES[g] + " isn't installed"); return; }
+        work("Applying...", () -> {
+            problems.setLength(0);
+            backup("peak", "settings get system peak_refresh_rate");
+            backup("min", "settings get system min_refresh_rate");
+            backup("overlay_" + pkg, "device_config get game_overlay " + pkg);
+            step("Closing the game", "am force-stop " + pkg);
+            step("Refresh rate", "settings put system peak_refresh_rate " + HZ[h]);
+            step("Refresh rate", "settings put system min_refresh_rate " + HZ[h]);
+            step("Resolution", "device_config put game_overlay " + pkg + " mode=2"
+                    + (s > 0 ? ",downscaleFactor=" + SCALES[s] : ""));
+            step("Performance mode", "cmd game mode performance " + pkg);
+            if (light) {
+                backup("bmode", "settings get system screen_brightness_mode");
+                backup("bvalue", "settings get system screen_brightness");
+                step("Auto brightness", "settings put system screen_brightness_mode 0");
+                step("Brightness", "cmd display set-brightness " + Math.max(b, 5) / 100f);
             }
-        }).start();
+            if (kill) step("Background cleanup", "am kill-all");
+            if (problems.length() == 0) {
+                say("Applied");
+                runOnUiThread(() -> startActivity(start));
+            } else {
+                say("Some settings didn't apply:" + problems
+                        + "\n\nIn Developer options, turn on \"Disable permission monitoring\" "
+                        + "(OnePlus, Oppo) or \"USB debugging (Security settings)\" (Xiaomi), "
+                        + "restart Shizuku and try again. You can open the game yourself.");
+            }
+        });
     }
 
-    /** Saves the original value once, so restore never records our own changes. */
+    private void compile() {
+        String pkg = PKGS[game.getCheckedRadioButtonId()];
+        work("Optimising. This can take a few minutes, keep the app open.", () ->
+                say("Result: " + shell.run("cmd package compile -m speed -f " + pkg)));
+    }
+
     private void backup(String key, String cmd) throws RemoteException {
-        if (!prefs.contains(key)) prefs.edit().putString(key, shell.run(cmd)).commit();
+        if (prefs.contains(key)) return;
+        String old = shell.run(cmd);
+        if (!old.contains("Exception") && !old.startsWith("Error")) prefs.edit().putString(key, old).commit();
     }
 
     private void restore() {
-        if (shell == null) { status.setText("Shizuku isn't connected"); return; }
-        new Thread(() -> {
-            try {
-                put("peak", "settings put system peak_refresh_rate ", "settings delete system peak_refresh_rate");
-                put("min", "settings put system min_refresh_rate ", "settings delete system min_refresh_rate");
-                for (String pkg : PKGS) {
-                    if (!prefs.contains("overlay_" + pkg)) continue;
-                    put("overlay_" + pkg, "device_config put game_overlay " + pkg + " ",
-                            "device_config delete game_overlay " + pkg);
-                    shell.run("cmd game mode standard " + pkg);
-                }
-                runOnUiThread(() -> status.setText("Original settings restored"));
-            } catch (RemoteException e) {
-                runOnUiThread(() -> status.setText("Restore failed: " + e.getMessage()));
+        work("Restoring...", () -> {
+            put("peak", "settings put system peak_refresh_rate ", "settings delete system peak_refresh_rate");
+            put("min", "settings put system min_refresh_rate ", "settings delete system min_refresh_rate");
+            put("bvalue", "settings put system screen_brightness ", "settings delete system screen_brightness");
+            put("bmode", "settings put system screen_brightness_mode ", "settings delete system screen_brightness_mode");
+            for (String pkg : PKGS) {
+                if (!prefs.contains("overlay_" + pkg)) continue;
+                put("overlay_" + pkg, "device_config put game_overlay " + pkg + " ",
+                        "device_config delete game_overlay " + pkg);
+                shell.run("cmd game mode standard " + pkg);
             }
-        }).start();
+            say("Original settings restored");
+        });
     }
 
     private void put(String key, String set, String delete) throws RemoteException {
@@ -142,49 +194,79 @@ public class MainActivity extends Activity {
         prefs.edit().remove(key).commit();
     }
 
-    private TextView text(LinearLayout parent, String s, int sp) {
+    private void say(String s) { runOnUiThread(() -> status.setText(s)); }
+
+    private LinearLayout column() {
+        LinearLayout l = new LinearLayout(this);
+        l.setOrientation(LinearLayout.VERTICAL);
+        return l;
+    }
+
+    private GradientDrawable shape(int color, int stroke) {
+        GradientDrawable d = new GradientDrawable();
+        d.setColor(color);
+        d.setCornerRadius(40);
+        d.setStroke(3, stroke);
+        return d;
+    }
+
+    private void add(LinearLayout parent, View v) {
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2);
+        lp.topMargin = 28;
+        parent.addView(v, lp);
+    }
+
+    private LinearLayout card(LinearLayout parent, String title) {
+        LinearLayout c = column();
+        c.setPadding(36, 28, 36, 28);
+        c.setBackground(shape(PANEL, PANEL));
+        text(c, title, 18, PINK);
+        add(parent, c);
+        return c;
+    }
+
+    private TextView text(LinearLayout parent, String s, int sp, int color) {
         TextView t = new TextView(this);
         t.setText(s);
         t.setTextSize(sp);
-        t.setTextColor(Color.WHITE);
-        t.setPadding(0, 16, 0, 16);
+        t.setTextColor(color);
+        t.setPadding(0, 8, 0, 8);
         parent.addView(t);
         return t;
     }
 
-    private RadioGroup group(LinearLayout parent, String label, String[] items, String key, int def) {
-        text(parent, label, 18).setTextColor(PINK);
+    private RadioGroup choices(LinearLayout parent, String[] items, String key, int def) {
         RadioGroup g = new RadioGroup(this);
-        GradientDrawable bg = new GradientDrawable();
-        bg.setColor(PANEL);
-        bg.setCornerRadius(32);
-        g.setBackground(bg);
-        g.setPadding(24, 12, 24, 12);
+        g.setOrientation(LinearLayout.HORIZONTAL);
         for (int i = 0; i < items.length; i++) {
             RadioButton b = new RadioButton(this);
             b.setId(i);
             b.setText(items[i]);
             b.setTextColor(Color.WHITE);
-            g.addView(b);
+            g.addView(b, new RadioGroup.LayoutParams(0, -2, 1));
         }
         g.check(prefs.getInt(key, def));
         parent.addView(g);
         return g;
     }
 
-    private void button(LinearLayout parent, String label, View.OnClickListener action) {
+    private CheckBox check(LinearLayout parent, String label, String key, boolean def) {
+        CheckBox b = new CheckBox(this);
+        b.setText(label);
+        b.setTextColor(Color.WHITE);
+        b.setChecked(prefs.getBoolean(key, def));
+        parent.addView(b);
+        return b;
+    }
+
+    private void button(LinearLayout parent, String label, boolean main, View.OnClickListener action) {
         Button b = new Button(this);
         b.setText(label);
         b.setAllCaps(false);
-        b.setTextColor(BLACK);
-        GradientDrawable bg = new GradientDrawable();
-        bg.setColor(PINK);
-        bg.setCornerRadius(64);
-        b.setBackground(bg);
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2);
-        lp.topMargin = 28;
-        parent.addView(b, lp);
+        b.setTextColor(main ? BLACK : PINK);
+        b.setBackground(shape(main ? PINK : BLACK, PINK));
         b.setOnClickListener(action);
+        add(parent, b);
     }
 
     @Override protected void onDestroy() {
